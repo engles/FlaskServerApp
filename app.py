@@ -568,6 +568,58 @@ def api_delete_order(order_id):
         "stock_restored": restore_stock and row["status"] != "dibatalkan",
     }), 200
 
+import requests
+
+# Sesuaikan URL dan Port tempat aplikasi Penjualan & Stok berjalan
+SALES_APP_API_URL = os.environ.get("SALES_APP_API_URL") or "http://https://englesdwi.pythonanywhere.com/api/sales/from-order"
+SALES_APP_API_KEY = os.environ.get("SALES_APP_API_KEY") or "RAHASIA_INTEGRASI_SAWITNIAGA_2026"
+
+def push_order_to_sales_app(db, order_id):
+    row = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+    if not row or row["status"] != "selesai":
+        return
+
+    # Join dengan tabel products agar SKU ikut terkirim untuk pencocokan Master Barang
+    items_rows = db.execute(
+        """
+        SELECT oi.*, COALESCE(p.sku, '') as sku
+        FROM order_items oi
+        LEFT JOIN products p ON oi.product_id = p.id
+        WHERE oi.order_id = ?
+        """,
+        (order_id,),
+    ).fetchall()
+
+    payload = {
+        "order_code": row["order_code"],
+        "customer_name": row["customer_name"],
+        "store_name": row["store_name"] or row["customer_name"],
+        "status": row["status"],
+        "created_at": row["created_at"],
+        "user_at": "SawitNiaga-App",
+        "items": [
+            {
+                "sku": i["sku"],
+                "product_name": i["product_name"],
+                "qty": i["qty"],
+                "unit_price": i["unit_price"],
+                "unit_buy_price": i["unit_buy_price"],
+            }
+            for i in items_rows
+        ],
+    }
+
+    try:
+        requests.post(
+            SALES_APP_API_URL,
+            json=payload,
+            headers={"X-API-KEY": SALES_APP_API_KEY, "Content-Type": "application/json"},
+            timeout=5,
+        )
+    except requests.RequestException as e:
+        # Log error ke console tanpa menggagalkan proses update status di SawitNiaga
+        print(f"[WARNING] Gagal sinkronisasi order {row['order_code']} ke aplikasi sales: {e}")
+
 @app.route("/api/orders/<int:order_id>/status", methods=["PATCH", "PUT"])
 def api_update_order_status(order_id):
     db = get_db()
@@ -583,6 +635,11 @@ def api_update_order_status(order_id):
 
     db.execute("UPDATE orders SET status = ? WHERE id = ?", (new_status, order_id))
     db.commit()
+
+    # Otomatis kirim ke aplikasi Penjualan & Stok jika status menjadi 'selesai'
+    if new_status == "selesai":
+        push_order_to_sales_app(db, order_id)
+    
     updated = db.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
     return jsonify(serialize_order(db, updated))
 
